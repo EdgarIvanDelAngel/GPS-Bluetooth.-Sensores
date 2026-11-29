@@ -88,7 +88,9 @@ class TrackState {
     this.trackedDeviceIds = const {},
     this.motionEvents = const [],
     this.bleDetections = const [],
+    this.isSaving = false,
     this.lastSavedId,
+    this.saveError,
   });
 
   final bool active;
@@ -107,9 +109,12 @@ class TrackState {
   final Set<String> trackedDeviceIds;
   final List<MotionSensorEvent> motionEvents;
   final List<BleDetectionLog> bleDetections;
+  final bool isSaving;
   final int? lastSavedId;
+  final String? saveError;
 
-  bool get weakGpsSignal => current != null && current!.accuracy > 35;
+  bool get weakGpsSignal =>
+      current != null && current!.accuracy > weakGpsAccuracyThresholdMeters;
 
   TrackState copyWith({
     bool? active,
@@ -129,7 +134,11 @@ class TrackState {
     Set<String>? trackedDeviceIds,
     List<MotionSensorEvent>? motionEvents,
     List<BleDetectionLog>? bleDetections,
+    bool? isSaving,
     int? lastSavedId,
+    bool clearLastSavedId = false,
+    String? saveError,
+    bool clearSaveError = false,
   }) {
     return TrackState(
       active: active ?? this.active,
@@ -149,7 +158,9 @@ class TrackState {
       trackedDeviceIds: trackedDeviceIds ?? this.trackedDeviceIds,
       motionEvents: motionEvents ?? this.motionEvents,
       bleDetections: bleDetections ?? this.bleDetections,
-      lastSavedId: lastSavedId ?? this.lastSavedId,
+      isSaving: isSaving ?? this.isSaving,
+      lastSavedId: clearLastSavedId ? null : (lastSavedId ?? this.lastSavedId),
+      saveError: clearSaveError ? null : (saveError ?? this.saveError),
     );
   }
 }
@@ -176,13 +187,13 @@ class TrackBloc extends Bloc<TrackEvent, TrackState> {
 
   void _onStart(StartTrack event, Emitter<TrackState> emit) {
     _lastBleLoggedAt.clear();
-    // Solo se reutiliza la ultima lectura si es reciente y precisa; de lo
-    // contrario se sumaria al recorrido la distancia hasta una posicion antigua.
+    // Solo se reutiliza la ultima lectura si es reciente y precisa (<= 50 m);
+    // de lo contrario se sumaria al recorrido la distancia hasta una posicion antigua.
     final cur = state.current;
     final fresh =
         cur != null &&
         DateTime.now().difference(cur.at).inSeconds <= 15 &&
-        cur.accuracy <= 50;
+        cur.accuracy <= maxRouteGpsAccuracyMeters;
     final initialPoints = fresh ? <TrackPoint>[cur] : const <TrackPoint>[];
     emit(
       state.copyWith(
@@ -194,6 +205,8 @@ class TrackBloc extends Bloc<TrackEvent, TrackState> {
         maxSpeedKmh: 0,
         motionEvents: const [],
         bleDetections: const [],
+        clearLastSavedId: true,
+        clearSaveError: true,
       ),
     );
   }
@@ -201,6 +214,13 @@ class TrackBloc extends Bloc<TrackEvent, TrackState> {
   void _onPosition(NewPosition event, Emitter<TrackState> emit) {
     if (!event.point.valid) return;
     if (!state.active) {
+      emit(state.copyWith(current: event.point));
+      return;
+    }
+
+    // Lecturas entre 50 m y < 100 m actualizan `current` para mostrar alerta de
+    // señal debil, pero no se integran al trazo ni a la distancia del recorrido.
+    if (event.point.accuracy > maxRouteGpsAccuracyMeters) {
       emit(state.copyWith(current: event.point));
       return;
     }
@@ -374,38 +394,45 @@ class TrackBloc extends Bloc<TrackEvent, TrackState> {
   }
 
   Future<void> _onStop(StopTrack event, Emitter<TrackState> emit) async {
-    int? savedId;
-    if (state.active && state.startedAt != null) {
-      final ended = DateTime.now();
-      final elapsed = ended.difference(state.startedAt!);
-      final avgKmh = averageSpeedKmh(state.distanceMeters, elapsed);
-      try {
-        final saved = await _store.saveRecord(
-          SavedTrackRecord(
-            startedAt: state.startedAt!,
-            endedAt: ended,
-            distanceMeters: state.distanceMeters,
-            averageSpeedKmh: avgKmh,
-            maxSpeedKmh: state.maxSpeedKmh,
-            points: state.points,
-            motionEvents: state.motionEvents,
-            bleDetections: state.bleDetections,
-          ),
-        );
-        savedId = saved.id;
-      } catch (_) {
-        savedId = null;
-      }
-    }
+    if (!state.active || state.startedAt == null || state.isSaving) return;
+    emit(state.copyWith(isSaving: true, clearSaveError: true));
 
-    emit(
-      state.copyWith(
-        active: false,
-        clearStartedAt: true,
-        currentSpeedKmh: 0,
-        lastSavedId: savedId,
-      ),
-    );
+    final ended = DateTime.now();
+    final elapsed = ended.difference(state.startedAt!);
+    final avgKmh = averageSpeedKmh(state.distanceMeters, elapsed);
+    try {
+      final saved = await _store.saveRecord(
+        SavedTrackRecord(
+          startedAt: state.startedAt!,
+          endedAt: ended,
+          distanceMeters: state.distanceMeters,
+          averageSpeedKmh: avgKmh,
+          maxSpeedKmh: state.maxSpeedKmh,
+          points: state.points,
+          motionEvents: state.motionEvents,
+          bleDetections: state.bleDetections,
+        ),
+      );
+      emit(
+        state.copyWith(
+          active: false,
+          isSaving: false,
+          clearStartedAt: true,
+          currentSpeedKmh: 0,
+          lastSavedId: saved.id,
+          clearSaveError: true,
+        ),
+      );
+    } catch (error) {
+      // Mantiene el recorrido visible/activo para permitir reintentar sin perder datos.
+      emit(
+        state.copyWith(
+          isSaving: false,
+          clearLastSavedId: true,
+          saveError: 'No se pudo guardar el recorrido en SQLite: $error',
+        ),
+      );
+    }
   }
 }
 
@@ -632,15 +659,6 @@ class _TrackHomeState extends State<TrackHome> {
     _gpsSub = null;
     if (!mounted) return;
     context.read<TrackBloc>().add(const StopTrack());
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: const Text('Recorrido guardado en SQLite.'),
-        action: SnackBarAction(
-          label: 'Ver historial',
-          onPressed: () => context.push('/history'),
-        ),
-      ),
-    );
   }
 
   Future<void> _startBleScan() async {
@@ -780,7 +798,23 @@ class _TrackHomeState extends State<TrackHome> {
 
   @override
   Widget build(BuildContext context) {
-    return BlocBuilder<TrackBloc, TrackState>(
+    return BlocConsumer<TrackBloc, TrackState>(
+      listenWhen: (previous, current) => previous.isSaving && !current.isSaving,
+      listener: (context, state) {
+        if (state.saveError != null) {
+          _showSnack(state.saveError!);
+        } else if (state.lastSavedId != null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: const Text('Recorrido guardado en SQLite.'),
+              action: SnackBarAction(
+                label: 'Ver historial',
+                onPressed: () => context.push('/history'),
+              ),
+            ),
+          );
+        }
+      },
       builder: (context, state) {
         final elapsed = state.startedAt == null
             ? Duration.zero
@@ -977,14 +1011,18 @@ class _TrackHomeState extends State<TrackHome> {
                                     backgroundColor: Colors.redAccent,
                                   )
                                 : null,
-                            onPressed: state.active ? _stopRoute : _startRoute,
+                            onPressed: state.isSaving
+                                ? null
+                                : (state.active ? _stopRoute : _startRoute),
                             icon: Icon(
                               state.active ? Icons.stop : Icons.play_arrow,
                             ),
                             label: Text(
-                              state.active
-                                  ? 'Finalizar recorrido'
-                                  : 'Iniciar recorrido',
+                              state.isSaving
+                                  ? 'Guardando...'
+                                  : (state.active
+                                        ? 'Finalizar recorrido'
+                                        : 'Iniciar recorrido'),
                             ),
                           ),
                           OutlinedButton.icon(

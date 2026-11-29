@@ -318,6 +318,9 @@ bool significantRotation(
   double thresholdRadPerSec = 1.5,
 }) => math.sqrt(x * x + y * y + z * z) > thresholdRadPerSec;
 
+const double weakGpsAccuracyThresholdMeters = 35;
+const double maxRouteGpsAccuracyMeters = 50;
+
 String proximityForRssi(int rssi) => rssi >= -55
     ? 'Muy cerca'
     : rssi >= -68
@@ -328,7 +331,7 @@ String proximityForRssi(int rssi) => rssi >= -55
 
 List<TrackPoint> filterTrackPoints(
   Iterable<TrackPoint> points, {
-  double maxAccuracyMeters = 50,
+  double maxAccuracyMeters = maxRouteGpsAccuracyMeters,
   double maxJumpMeters = 1000,
   double maxPlausibleSpeedKmh = 200,
 }) {

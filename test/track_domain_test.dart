@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gps_ble_sensors_app/main.dart'
     show
         TrackBloc,
         DevicesChanged,
         StartTrack,
+        StopTrack,
         ToggleTrackedDevice,
         NewPosition,
         RefreshRestingSpeed;
@@ -162,4 +165,135 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 30));
     expect(bloc.state.currentSpeedKmh, equals(0));
   });
+
+  test('StopTrack waits for SQLite write, prevents duplicate saves, and preserves route on error', () async {
+    final completer = Completer<SavedTrackRecord>();
+    final store = _FakeTrackStore(onSave: (_) => completer.future);
+    final bloc = TrackBloc(store: store);
+    addTearDown(bloc.close);
+
+    bloc.add(const StartTrack());
+    bloc.add(NewPosition(TrackPoint(19.4326, -99.1332, DateTime.now(), 10)));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    // Dos pulsaciones seguidas de Finalizar solo disparan un guardado.
+    bloc.add(const StopTrack());
+    bloc.add(const StopTrack());
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    expect(store.saveCalls, 1);
+    expect(bloc.state.isSaving, isTrue);
+    expect(bloc.state.lastSavedId, isNull);
+
+    completer.complete(
+      SavedTrackRecord(
+        id: 42,
+        startedAt: bloc.state.startedAt!,
+        endedAt: DateTime.now(),
+        distanceMeters: 0,
+        averageSpeedKmh: 0,
+        maxSpeedKmh: 0,
+        points: bloc.state.points,
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    expect(bloc.state.isSaving, isFalse);
+    expect(bloc.state.active, isFalse);
+    expect(bloc.state.lastSavedId, 42);
+    expect(bloc.state.saveError, isNull);
+
+    // Si SQLite falla, no confirma guardado y conserva el recorrido visible.
+    final failingStore = _FakeTrackStore(
+      onSave: (_) => Future<SavedTrackRecord>.error(Exception('disk full')),
+    );
+    final failingBloc = TrackBloc(store: failingStore);
+    addTearDown(failingBloc.close);
+
+    failingBloc.add(const StartTrack());
+    failingBloc.add(
+      NewPosition(TrackPoint(19.4326, -99.1332, DateTime.now(), 12)),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    failingBloc.add(const StopTrack());
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    expect(failingBloc.state.isSaving, isFalse);
+    expect(failingBloc.state.lastSavedId, isNull);
+    expect(failingBloc.state.saveError, contains('disk full'));
+    expect(failingBloc.state.active, isTrue);
+    expect(failingBloc.state.points, hasLength(1));
+  });
+
+  test('GPS accuracy policy distinguishes weak signal (35m), route inclusion (50m), and validity (<100m)', () async {
+    final bloc = TrackBloc(store: TrackStore(customDatabase: null));
+    addTearDown(bloc.close);
+    final t0 = DateTime.now();
+
+    // Fuera de recorrido, 35m no muestra alerta y 80m (<100m) actualiza `current` con alerta.
+    bloc.add(NewPosition(TrackPoint(19.4326, -99.1332, t0, 35)));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(bloc.state.weakGpsSignal, isFalse);
+
+    bloc.add(NewPosition(TrackPoint(19.4327, -99.1332, t0, 80)));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(bloc.state.weakGpsSignal, isTrue);
+    expect(bloc.state.current?.accuracy, 80);
+
+    // Al iniciar recorrido, `current` con 80m (>50m) no se reutiliza como primer punto.
+    bloc.add(const StartTrack());
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(bloc.state.points, isEmpty);
+
+    // 40m (<=50m) entra al recorrido y activa señal débil (>35m).
+    bloc.add(
+      NewPosition(
+        TrackPoint(19.4328, -99.1332, t0.add(const Duration(seconds: 5)), 40),
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(bloc.state.points, hasLength(1));
+    expect(bloc.state.weakGpsSignal, isTrue);
+
+    // 70m (>50m y <100m) actualiza `current` y mantiene alerta sin contaminar `points`.
+    bloc.add(
+      NewPosition(
+        TrackPoint(19.4335, -99.1332, t0.add(const Duration(seconds: 10)), 70),
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(bloc.state.points, hasLength(1));
+    expect(bloc.state.distanceMeters, 0);
+    expect(bloc.state.current?.accuracy, 70);
+
+    // >=100m es inválido estructuralmente y se descarta por completo.
+    bloc.add(
+      NewPosition(
+        TrackPoint(19.4340, -99.1332, t0.add(const Duration(seconds: 15)), 120),
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(bloc.state.current?.accuracy, 70);
+
+    // filterTrackPoints conserva exactamente el límite de 50m.
+    final filtered = filterTrackPoints([
+      TrackPoint(19.4326, -99.1332, t0, 50),
+      TrackPoint(19.4327, -99.1332, t0.add(const Duration(seconds: 5)), 51),
+    ]);
+    expect(filtered, hasLength(1));
+  });
+}
+
+class _FakeTrackStore extends TrackStore {
+  _FakeTrackStore({required this.onSave}) : super(customDatabase: null);
+
+  final Future<SavedTrackRecord> Function(SavedTrackRecord record) onSave;
+  int saveCalls = 0;
+
+  @override
+  Future<SavedTrackRecord> saveRecord(SavedTrackRecord record) {
+    saveCalls++;
+    return onSave(record);
+  }
 }
